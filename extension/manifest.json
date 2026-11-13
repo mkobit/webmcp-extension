@@ -6,6 +6,7 @@
   "minimum_chrome_version": "157.0.8083.0",
   "permissions": [
     "sidePanel",
+    "tabs",
     "scripting",
     "webNavigation",
     "favicon",
