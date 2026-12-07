@@ -60,6 +60,10 @@ export interface AcpPromptParams {
   prompt: string;
 }
 
+export interface AcpCancelParams {
+  sessionId: string;
+}
+
 export interface AcpSessionUpdateNotification {
   sessionId: string;
   update: {

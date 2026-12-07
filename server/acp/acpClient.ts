@@ -8,6 +8,7 @@ import type { Duplex } from 'node:stream';
 import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import type {
+  AcpCancelParams,
   AcpInitializeParams,
   AcpInitializeResult,
   AcpNewSessionParams,
@@ -50,7 +51,10 @@ export class AcpClient extends EventEmitter {
 
   public get connected(): boolean {
     return Boolean(
-      (this.childProcess && !this.childProcess.killed) ||
+      (this.childProcess &&
+        !this.childProcess.killed &&
+        this.childProcess.exitCode === null &&
+        this.childProcess.signalCode === null) ||
       (this.stream && !this.stream.destroyed)
     );
   }
@@ -101,8 +105,14 @@ export class AcpClient extends EventEmitter {
       }
 
       stdout.on('data', (chunk: Buffer) => this.handleData(chunk.toString('utf-8')));
-      this.childProcess.on('error', (err) => this.emit('error', err));
+      this.childProcess.on('error', (err) => {
+        this.rejectPendingRequests(`AcpClient process error: ${err.message}`);
+        this.childProcess = undefined;
+        this.emit('error', err);
+      });
       this.childProcess.on('exit', (code, signal) => {
+        this.rejectPendingRequests(`AcpClient process exited (code ${code}, signal ${signal})`);
+        this.childProcess = undefined;
         this.emit('close', { code, signal });
       });
 
@@ -221,10 +231,36 @@ export class AcpClient extends EventEmitter {
     }
   }
 
+  public notify<TParams = unknown>(method: string, params: TParams): void {
+    const notification: JsonRpcNotification<TParams> = {
+      jsonrpc: '2.0',
+      method,
+      params,
+    };
+    this.sendRaw(notification);
+  }
+
+  public cancel(sessionId?: string): void {
+    const targetSessionId = sessionId || this.activeSessionId;
+    if (!targetSessionId || !this.connected) {
+      return;
+    }
+    try {
+      this.notify<AcpCancelParams>('session/cancel', { sessionId: targetSessionId });
+    } catch {
+      // Ignore send errors if the transport closed concurrently.
+    }
+  }
+
   public async request<TResult = unknown, TParams = unknown>(
     method: string,
-    params: TParams
+    params: TParams,
+    signal?: AbortSignal
   ): Promise<TResult> {
+    if (signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+
     const id = this.nextId++;
     const req: JsonRpcRequest<TParams> = {
       jsonrpc: '2.0',
@@ -234,13 +270,36 @@ export class AcpClient extends EventEmitter {
     };
 
     return new Promise<TResult>((resolve, reject) => {
+      let onAbort: (() => void) | undefined;
+      const cleanup = () => {
+        if (onAbort && signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+
       this.pendingRequests.set(id, {
-        resolve: resolve as (val: unknown) => void,
-        reject,
+        resolve: (val: unknown) => {
+          cleanup();
+          resolve(val as TResult);
+        },
+        reject: (err: Error) => {
+          cleanup();
+          reject(err);
+        },
       });
+
+      if (signal) {
+        onAbort = () => {
+          this.pendingRequests.delete(id);
+          reject(new DOMException('The operation was aborted.', 'AbortError'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
       try {
         this.sendRaw(req);
       } catch (err) {
+        cleanup();
         this.pendingRequests.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
@@ -278,11 +337,15 @@ export class AcpClient extends EventEmitter {
   public async prompt(
     promptText: string,
     onUpdate?: (update: AcpSessionUpdateNotification['update']) => void,
-    sessionId?: string
+    sessionId?: string,
+    signal?: AbortSignal
   ): Promise<unknown> {
     const targetSessionId = sessionId || this.activeSessionId;
     if (!targetSessionId) {
       throw new Error('No active session ID. Call newSession first.');
+    }
+    if (signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
     }
 
     let updateListener: ((data: AcpSessionUpdateNotification) => void) | undefined;
@@ -295,13 +358,19 @@ export class AcpClient extends EventEmitter {
       this.on('session/update', updateListener);
     }
 
+    const onAbort = () => {
+      this.cancel(targetSessionId);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     try {
       const params: AcpPromptParams = {
         sessionId: targetSessionId,
         prompt: promptText,
       };
-      return await this.request('session/prompt', params);
+      return await this.request('session/prompt', params, signal);
     } finally {
+      signal?.removeEventListener('abort', onAbort);
       if (updateListener) {
         this.removeListener('session/update', updateListener);
       }
