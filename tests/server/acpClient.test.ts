@@ -319,3 +319,22 @@ test('acpClient - spawn error rejects pending requests and marks connected false
   assert.ok(err instanceof Error);
   assert.equal(client.connected, false);
 });
+
+test('acpClient - forwards spawned process stderr lines to onStderr and stderr event', async () => {
+  const callbackLines: string[] = [];
+  const eventLines: string[] = [];
+
+  const client = new AcpClient({
+    command: process.execPath,
+    args: ['-e', 'process.stderr.write("line-one\\nline-two"); setTimeout(() => process.exit(0), 20);'],
+    onStderr: (line) => callbackLines.push(line),
+  });
+  client.on('stderr', (line: string) => eventLines.push(line));
+
+  const closePromise = new Promise<void>((resolve) => client.once('close', () => resolve()));
+  await client.connect();
+  await closePromise;
+
+  assert.deepEqual(callbackLines, ['line-one', 'line-two']);
+  assert.deepEqual(eventLines, ['line-one', 'line-two']);
+});

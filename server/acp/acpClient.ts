@@ -27,6 +27,7 @@ export interface AcpClientOptions {
   port?: number;
   host?: string;
   stream?: Duplex;
+  onStderr?: (line: string) => void;
 }
 
 export class AcpClient extends EventEmitter {
@@ -95,16 +96,39 @@ export class AcpClient extends EventEmitter {
 
     if (this.options.command) {
       this.childProcess = spawn(this.options.command, this.options.args ?? [], {
-        stdio: ['pipe', 'pipe', 'inherit'],
+        stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...process.env },
       });
 
-      const { stdin, stdout } = this.childProcess;
+      const { stdin, stdout, stderr } = this.childProcess;
       if (!stdin || !stdout) {
         throw new Error('Failed to spawn ACP process with piped standard I/O');
       }
 
       stdout.on('data', (chunk: Buffer) => this.handleData(chunk.toString('utf-8')));
+      if (stderr) {
+        let stderrBuffer = '';
+        const emitStderrLine = (rawLine: string) => {
+          const line = rawLine.replace(/\r$/, '');
+          if (!line) return;
+          this.options.onStderr?.(line);
+          this.emit('stderr', line);
+        };
+        stderr.on('data', (chunk: Buffer) => {
+          stderrBuffer += chunk.toString('utf-8');
+          const lines = stderrBuffer.split('\n');
+          stderrBuffer = lines.pop() ?? '';
+          for (const line of lines) {
+            emitStderrLine(line);
+          }
+        });
+        stderr.on('end', () => {
+          if (stderrBuffer) {
+            emitStderrLine(stderrBuffer);
+            stderrBuffer = '';
+          }
+        });
+      }
       this.childProcess.on('error', (err) => {
         this.rejectPendingRequests(`AcpClient process error: ${err.message}`);
         this.childProcess = undefined;

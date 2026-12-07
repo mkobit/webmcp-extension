@@ -164,6 +164,15 @@ async function getConnectedAcpClient(requestedPort?: number): Promise<AcpClient>
       client = new AcpClient({
         command: parts[0],
         args: parts.slice(1),
+        onStderr: (line) => {
+          console.error(`[acp-runner] ${line}`);
+          recordServerLog({
+            method: 'ACP',
+            path: 'acp-runner/stderr',
+            statusCode: 0,
+            error: line,
+          });
+        },
       });
     } else {
       client = new AcpClient({
@@ -733,10 +742,26 @@ export const server = http.createServer(async (req, res) => {
             res.write(JSON.stringify({ done: true, chatId: currentChatId, text: fullText, functionCalls: [] }) + '\n');
             res.end();
           }
+          recordServerLog({
+            method: req.method,
+            path: url.pathname,
+            statusCode: 200,
+            startTime,
+            requestPayload: { chatId: currentChatId, backend: 'companion-acp', message, tools },
+            responsePayload: { text: fullText },
+          });
         } catch (err: unknown) {
           acpSessions.delete(currentChatId);
+          const errMsg = err instanceof Error ? err.message : String(err);
+          recordServerLog({
+            method: req.method,
+            path: url.pathname,
+            statusCode: 500,
+            startTime,
+            requestPayload: { chatId: currentChatId, backend: 'companion-acp', message, tools },
+            error: errMsg,
+          });
           if (!aborted && !res.writableEnded) {
-            const errMsg = err instanceof Error ? err.message : String(err);
             res.write(JSON.stringify({ error: errMsg }) + '\n');
             res.end();
           }
