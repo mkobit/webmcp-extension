@@ -38,6 +38,7 @@ import {
   type ChatTurnResponse,
   type PendingToolCheckpoint,
   type PendingToolPermission,
+  type ToolDeclaration,
   UserFacingError,
   type WebMCPTool,
 } from '../types/index.js';
@@ -130,6 +131,25 @@ function toolResponse(
   response: ToolResponse['functionResponse']['response']
 ): ToolResponse {
   return { functionResponse: { id: call.id, name: call.name, response } };
+}
+
+/**
+ * Builds tool declarations for the backend, preserving `untrustedContentHint`
+ * when `includeUntrustedHint` is enabled (for companion ACP spotlighting).
+ */
+export function buildAcpToolDecls(
+  tools: WebMCPTool[],
+  includeUntrustedHint: boolean
+): ToolDeclaration[] {
+  const decls = buildToolDecls(tools);
+  if (!includeUntrustedHint) return decls;
+  return decls.map((decl) => {
+    const { name, frameId } = decodeToolName(decl.name);
+    const match = tools.find(
+      (t) => t.name === name && (frameId === undefined || (t.frameId ?? 0) === frameId)
+    );
+    return match?.untrustedContentHint ? { ...decl, untrustedContentHint: true } : decl;
+  });
 }
 
 /**
@@ -502,18 +522,18 @@ export function useAgentSession(
               favicon: movedInfo.favicon || prev.favicon,
             }));
           }
-          if (callOptions?.raw && internals.chatId) {
-            await waitForToolsToSettle(toolsView, {
-              requestTools: () => requestTabTools(turnTabId),
-              signal,
-            });
-            if (signal.aborted) return null;
-            await postToBackend(
-              `/api/mcp/tools?session=${encodeURIComponent(internals.chatId)}`,
-              { tools: buildToolDecls(toolsView.current) },
-              { signal }
-            ).catch(() => {});
-          }
+        }
+        if (callOptions?.raw && internals.chatId) {
+          await waitForToolsToSettle(toolsView, {
+            requestTools: () => requestTabTools(turnTabId),
+            signal,
+          });
+          if (signal.aborted) return null;
+          await postToBackend(
+            `/api/mcp/tools?session=${encodeURIComponent(internals.chatId)}`,
+            { tools: buildAcpToolDecls(toolsView.current, true) },
+            { signal }
+          ).catch(() => {});
         }
 
         const schemaViolation = checkOutputSchema(rawRes, targetTool);
@@ -555,38 +575,71 @@ export function useAgentSession(
       }
     };
 
-    const onToolCall = (call: StreamToolCall) => {
-      void (async () => {
-        const response = await runToolCall(
-          { id: call.callId, name: call.name, args: call.args },
-          { raw: true }
-        );
-        if (signal.aborted || !response) {
-          void postToBackend('/api/mcp/result', {
-            callId: call.callId,
-            sessionId: internals.chatId,
-            error: 'Turn aborted by user.',
-          }).catch(() => {});
-          return;
-        }
+    let toolCallQueue: Promise<void> = Promise.resolve();
+
+    const handleStreamToolCall = async (call: StreamToolCall): Promise<void> => {
+      if (signal.aborted) {
         await postToBackend('/api/mcp/result', {
           callId: call.callId,
           sessionId: internals.chatId,
-          ...response.functionResponse.response,
+          error: 'Turn aborted by user.',
         }).catch(() => {});
-      })();
+        return;
+      }
+
+      const response = await runToolCall(
+        { id: call.callId, name: call.name, args: call.args },
+        { raw: true }
+      );
+      if (signal.aborted || !response) {
+        await postToBackend('/api/mcp/result', {
+          callId: call.callId,
+          sessionId: internals.chatId,
+          error: 'Turn aborted by user.',
+        }).catch(() => {});
+        return;
+      }
+
+      try {
+        await postToBackend(
+          '/api/mcp/result',
+          {
+            callId: call.callId,
+            sessionId: internals.chatId,
+            ...response.functionResponse.response,
+          },
+          { signal }
+        );
+      } catch (err: unknown) {
+        if (signal.aborted) return;
+        const message = formatErrorMessage(err);
+        console.error('[WebMCP] Failed to deliver ACP tool result:', message, err);
+        persistTurnOutput(tabId, '', onDeviceModelRef.current);
+        showStreamingText('');
+        addMessage({
+          id: generateId(),
+          role: 'error',
+          text: `Failed to deliver tool result to backend: ${message}`,
+        });
+        if (internals.chatId) {
+          endChat(internals.chatId, { onDevice: onDeviceModelRef.current });
+          internals.chatId = undefined;
+        }
+        abortController.abort();
+        tabSessions.update(tabId, { pendingPermission: null, pendingCheckpoint: null, busy: false });
+        if (internals.abortController === abortController) {
+          internals.abortController = null;
+        }
+      }
+    };
+
+    const onToolCall = (call: StreamToolCall) => {
+      toolCallQueue = toolCallQueue.then(() => handleStreamToolCall(call)).catch(() => {});
     };
 
     try {
       const acpEnabled = !onDeviceModelRef.current && acpBackendRef.current;
-      const toolDecls = buildToolDecls(toolsView.current).map((decl) => {
-        if (!acpEnabled) return decl;
-        const { name, frameId } = decodeToolName(decl.name);
-        const match = toolsView.current.find(
-          (t) => t.name === name && (frameId === undefined || (t.frameId ?? 0) === frameId)
-        );
-        return match?.untrustedContentHint ? { ...decl, untrustedContentHint: true } : decl;
-      });
+      const toolDecls = buildAcpToolDecls(toolsView.current, acpEnabled);
       let currentResult: ChatTurnResponse = await sendChatTurn(
         {
           message: textToSend,
