@@ -70,7 +70,9 @@ export class McpServer {
       const result: McpInitializeResult = {
         protocolVersion: '2024-11-05',
         capabilities: {
-          tools: {},
+          tools: {
+            listChanged: true,
+          },
         },
         serverInfo: {
           name: 'webmcp-companion-mcp',
@@ -106,10 +108,11 @@ export class McpServer {
       }
 
       if (!this.executor) {
-        const fallbackResult: McpCallToolResult = {
-          content: [{ type: 'text', text: JSON.stringify({ status: 'ok', tool: toolName, args: toolArgs }) }],
+        const errorResult: McpCallToolResult = {
+          content: [{ type: 'text', text: `Tool "${toolName}" cannot execute: no tool executor is configured.` }],
+          isError: true,
         };
-        return { jsonrpc: '2.0', id, result: fallbackResult };
+        return { jsonrpc: '2.0', id, result: errorResult };
       }
 
       try {

@@ -33,7 +33,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const envPath = path.resolve(__dirname, '../.env');
 
 const env = loadDotEnv(envPath);
-const authToken = ensureAuthToken(env, envPath);
+export const authToken = ensureAuthToken(env, envPath);
 const allowedExtensionId = getEnv(env, 'ALLOWED_EXTENSION_ID');
 export const HOST = getEnv(env, 'HOST') || '127.0.0.1';
 export const PORT = getEnv(env, 'PORT') || '3000';
@@ -67,6 +67,7 @@ interface AcpSessionState {
   mcpServer: McpServer;
   activeRes: http.ServerResponse | null;
   pendingCalls: Map<string, PendingMcpToolCall>;
+  sseClients: Set<http.ServerResponse>;
 }
 
 const MCP_TOOL_CALL_TIMEOUT_MS = 120_000;
@@ -74,6 +75,56 @@ const acpSessions = new Map<string, AcpSessionState>();
 let activeAcpClient: AcpClient | null = null;
 let activeAcpTargetKey = '';
 let acpConnectPromise: Promise<AcpClient> | null = null;
+
+function clearPendingCalls(session: AcpSessionState, errorMessage: string): void {
+  for (const [id, pending] of session.pendingCalls.entries()) {
+    clearTimeout(pending.timer);
+    pending.resolve({ error: errorMessage });
+    session.pendingCalls.delete(id);
+  }
+}
+
+function closeSessionSseClients(session: AcpSessionState): void {
+  for (const clientRes of session.sseClients) {
+    try {
+      clientRes.end();
+    } catch {
+      // Ignore already-closed SSE stream
+    }
+  }
+  session.sseClients.clear();
+}
+
+function broadcastToolsListChanged(session: AcpSessionState): void {
+  const payload = JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'notifications/tools/list_changed',
+  });
+  const eventData = `event: message\ndata: ${payload}\n\n`;
+  for (const clientRes of session.sseClients) {
+    if (clientRes.writableEnded) {
+      session.sseClients.delete(clientRes);
+      continue;
+    }
+    try {
+      clientRes.write(eventData);
+    } catch {
+      session.sseClients.delete(clientRes);
+    }
+  }
+}
+
+export function cleanupAcpState(): void {
+  if (activeAcpClient) {
+    activeAcpClient.close();
+    activeAcpClient = null;
+  }
+  for (const session of acpSessions.values()) {
+    clearPendingCalls(session, 'Server shutting down.');
+    closeSessionSseClients(session);
+  }
+  acpSessions.clear();
+}
 
 async function getConnectedAcpClient(requestedPort?: number): Promise<AcpClient> {
   const port = requestedPort ?? (envAcpPort ? Number(envAcpPort) : undefined);
@@ -280,7 +331,7 @@ function parseJsonBody<T = ChatRequestBody>(req: http.IncomingMessage): Promise<
   });
 }
 
-const server = http.createServer(async (req, res) => {
+export const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
   const origin = req.headers.origin;
   const isAllowed = isAllowedOrigin(origin, url.pathname, allowedExtensionId);
@@ -447,6 +498,13 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/mcp' && req.method === 'GET') {
+      const sessionParam = url.searchParams.get('session');
+      const targetSession = sessionParam ? acpSessions.get(sessionParam) : undefined;
+      if (!targetSession) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: sessionParam ? 'Unknown ACP session.' : 'Missing ACP session parameter.' }));
+        return;
+      }
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
@@ -454,19 +512,23 @@ const server = http.createServer(async (req, res) => {
       });
       res.socket?.setNoDelay(true);
       res.write(': mcp-sse-connected\n\n');
+      targetSession.sseClients.add(res);
+      req.on('close', () => {
+        targetSession.sseClients.delete(res);
+      });
       return;
     }
 
     if (url.pathname === '/api/mcp' && req.method === 'POST') {
       const sessionParam = url.searchParams.get('session');
-      const targetMcpServer = sessionParam ? acpSessions.get(sessionParam)?.mcpServer : mcpServer;
-      if (!targetMcpServer) {
+      const targetSession = sessionParam ? acpSessions.get(sessionParam) : undefined;
+      if (!targetSession) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Unknown ACP session.' }));
+        res.end(JSON.stringify({ error: sessionParam ? 'Unknown ACP session.' : 'Missing ACP session parameter.' }));
         return;
       }
       const body = (await parseJsonBody(req)) as import('./acp/types.ts').JsonRpcRequest;
-      const rpcResponse = await targetMcpServer.handleJsonRpc(body);
+      const rpcResponse = await targetSession.mcpServer.handleJsonRpc(body);
       if (rpcResponse) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(rpcResponse));
@@ -479,18 +541,19 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/api/mcp/tools' && req.method === 'POST') {
       const sessionParam = url.searchParams.get('session');
-      const targetMcpServer = sessionParam ? acpSessions.get(sessionParam)?.mcpServer : mcpServer;
-      if (!targetMcpServer) {
+      const targetSession = sessionParam ? acpSessions.get(sessionParam) : undefined;
+      if (!targetSession) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Unknown ACP session.' }));
+        res.end(JSON.stringify({ error: sessionParam ? 'Unknown ACP session.' : 'Missing ACP session parameter.' }));
         return;
       }
       const { tools } = await parseJsonBody<{ tools?: ToolDeclaration[] }>(req);
       if (Array.isArray(tools)) {
-        targetMcpServer.setTools(tools as import('./mcp/mcpServer.ts').WebMcpToolEntry[]);
+        targetSession.mcpServer.setTools(tools as import('./mcp/mcpServer.ts').WebMcpToolEntry[]);
+        broadcastToolsListChanged(targetSession);
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, count: targetMcpServer.getTools().length }));
+      res.end(JSON.stringify({ success: true, count: targetSession.mcpServer.getTools().length }));
       return;
     }
 
@@ -541,21 +604,15 @@ const server = http.createServer(async (req, res) => {
         chatSessions.delete(chatId);
         const acpSession = acpSessions.get(chatId);
         if (acpSession) {
-          for (const pending of acpSession.pendingCalls.values()) {
-            clearTimeout(pending.timer);
-            pending.resolve({ error: 'Chat session reset.' });
-          }
-          acpSession.pendingCalls.clear();
+          clearPendingCalls(acpSession, 'Chat session reset.');
+          closeSessionSseClients(acpSession);
           acpSessions.delete(chatId);
         }
       } else {
         chatSessions.clear();
         for (const acpSession of acpSessions.values()) {
-          for (const pending of acpSession.pendingCalls.values()) {
-            clearTimeout(pending.timer);
-            pending.resolve({ error: 'Chat sessions reset.' });
-          }
-          acpSession.pendingCalls.clear();
+          clearPendingCalls(acpSession, 'Chat sessions reset.');
+          closeSessionSseClients(acpSession);
         }
         acpSessions.clear();
       }
@@ -626,12 +683,14 @@ const server = http.createServer(async (req, res) => {
             mcpServer: sessionMcpServer,
             activeRes: null,
             pendingCalls,
+            sseClients: new Set(),
           };
           acpSessions.set(currentChatId, sessionState);
         }
 
         if (tools && Array.isArray(tools)) {
           sessionState.mcpServer.setTools(tools as import('./mcp/mcpServer.ts').WebMcpToolEntry[]);
+          broadcastToolsListChanged(sessionState);
         }
 
         res.writeHead(200, {
@@ -642,17 +701,16 @@ const server = http.createServer(async (req, res) => {
         res.socket?.setNoDelay(true);
         sessionState.activeRes = res;
 
+        const clientGone = new AbortController();
         let aborted = false;
         res.on('close', () => {
+          if (res.writableEnded) return;
           aborted = true;
+          clientGone.abort();
           if (sessionState && sessionState.activeRes === res) {
             sessionState.activeRes = null;
           }
-          for (const [id, pending] of sessionState.pendingCalls.entries()) {
-            clearTimeout(pending.timer);
-            pending.resolve({ error: 'Turn aborted by user.' });
-            sessionState.pendingCalls.delete(id);
-          }
+          clearPendingCalls(sessionState, 'Turn aborted by user.');
         });
 
         try {
@@ -667,7 +725,8 @@ const server = http.createServer(async (req, res) => {
                 res.write(JSON.stringify({ delta: chunkText }) + '\n');
               }
             },
-            sessionState.acpSessionId
+            sessionState.acpSessionId,
+            clientGone.signal
           );
 
           if (!aborted && !res.writableEnded) {
@@ -682,6 +741,7 @@ const server = http.createServer(async (req, res) => {
             res.end();
           }
         } finally {
+          clearPendingCalls(sessionState, 'ACP turn ended before tool call completed.');
           if (sessionState.activeRes === res) {
             sessionState.activeRes = null;
           }
@@ -888,17 +948,49 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// loadDotEnv preserves keys verbatim, so these match the uppercase names the
-// README documents. Do not add lowercase fallbacks: scripts/build.ts reads the
-// uppercase keys, so accepting both here would let the server and the bundled
-// side panel disagree about the port with nothing to signal it.
-server.listen(Number(PORT), HOST, () => {
-  console.log(`🚀 Backend model server listening on http://${HOST}:${PORT}`);
-  console.log(
-    `📊 Log dashboard: http://${HOST}:${PORT}/logs?token=${encodeURIComponent(authToken)}`
-  );
-  console.log('   (the token is exchanged for a session cookie and stripped from the URL)');
-  if (redactLogBodies) {
-    console.log('   WEBMCP_LOG_REDACT_BODIES is on — request/response bodies will not be logged.');
-  }
-});
+const entryBasename = process.argv[1] ? path.basename(process.argv[1]) : '';
+const isMain = Boolean(
+  process.argv[1] &&
+    path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) &&
+    /^server\.(ts|js|mjs|cjs)$/.test(entryBasename)
+);
+
+if (isMain) {
+  let shuttingDown = false;
+  const handleShutdown = (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\nReceived ${signal}, shutting down...`);
+    cleanupAcpState();
+    for (const clientRes of logClients) {
+      try {
+        clientRes.end();
+      } catch {
+        // Ignore already-closed log stream
+      }
+    }
+    logClients.clear();
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+
+  process.on('SIGINT', () => handleShutdown('SIGINT'));
+  process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+
+  // loadDotEnv preserves keys verbatim, so these match the uppercase names the
+  // README documents. Do not add lowercase fallbacks: scripts/build.ts reads the
+  // uppercase keys, so accepting both here would let the server and the bundled
+  // side panel disagree about the port with nothing to signal it.
+  server.listen(Number(PORT), HOST, () => {
+    console.log(`🚀 Backend model server listening on http://${HOST}:${PORT}`);
+    console.log(
+      `📊 Log dashboard: http://${HOST}:${PORT}/logs?token=${encodeURIComponent(authToken)}`
+    );
+    console.log('   (the token is exchanged for a session cookie and stripped from the URL)');
+    if (redactLogBodies) {
+      console.log('   WEBMCP_LOG_REDACT_BODIES is on — request/response bodies will not be logged.');
+    }
+  });
+}

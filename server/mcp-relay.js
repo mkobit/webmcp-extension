@@ -62,6 +62,22 @@ function forwardMessage(message) {
       res.setEncoding('utf-8');
       res.on('data', (d) => (body += d));
       res.on('end', () => {
+        const statusCode = res.statusCode ?? 0;
+        if (statusCode < 200 || statusCode >= 300) {
+          const detail = body.trim();
+          const errorResponse = {
+            jsonrpc: '2.0',
+            id: message.id ?? null,
+            error: {
+              code: -32603,
+              message: detail
+                ? `HTTP ${statusCode} from ${targetUrl}: ${detail}`
+                : `HTTP ${statusCode} from ${targetUrl}`,
+            },
+          };
+          process.stdout.write(JSON.stringify(errorResponse) + '\n');
+          return;
+        }
         if (body.trim()) {
           process.stdout.write(body.trim() + '\n');
         }

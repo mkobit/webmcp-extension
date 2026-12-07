@@ -33,6 +33,7 @@ test('mcpServer - responds to initialize and lists tools', async () => {
   const initResult = initRes.result as McpInitializeResult;
   assert.equal(initResult.protocolVersion, '2024-11-05');
   assert.equal(initResult.serverInfo.name, 'webmcp-companion-mcp');
+  assert.deepEqual(initResult.capabilities.tools, { listChanged: true });
 
   // Test notifications/initialized
   const notifyReq: JsonRpcRequest = {
@@ -175,4 +176,22 @@ test('mcpServer - truncates output exceeding 8,000 characters', async () => {
   const callResult = callRes.result as McpCallToolResult;
   assert.ok(callResult.content[0].text.length < 9000);
   assert.match(callResult.content[0].text, /\[truncated\]/);
+});
+
+test('mcpServer - tools/call without an executor returns isError: true', async () => {
+  const mcp = new McpServer();
+  mcp.setTools([{ name: 'doThing', description: 'Does a thing' }]);
+
+  const callReq: JsonRpcRequest = {
+    jsonrpc: '2.0',
+    id: 50,
+    method: 'tools/call',
+    params: { name: 'doThing', arguments: { x: 1 } },
+  };
+
+  const callRes = await mcp.handleJsonRpc(callReq);
+  assert.ok(callRes);
+  const callResult = callRes.result as McpCallToolResult;
+  assert.equal(callResult.isError, true);
+  assert.match(callResult.content[0].text, /no tool executor is configured/i);
 });
